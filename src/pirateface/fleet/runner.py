@@ -197,6 +197,7 @@ def _apply(budget_bytes, current, fleet_dir, held, handles):
         _evict(entry, fleet_dir, held, handles)
     for job in decision.jobs:
         _fetch(job, fleet_dir, held, handles)
+        held.save()  # a fetch can take hours: a restart must not lose what earlier ones placed
     for repo_id, path, why in decision.skipped:
         print(f"[pirateface] smart-seed: skipped {repo_id} {path}: {why}")
     held.save()

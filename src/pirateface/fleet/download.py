@@ -14,7 +14,7 @@ from pirateface.client import alerts, api
 from pirateface.client.files import Unsafe, _file_index, files_in
 from pirateface.client.torrent.helpers import _pieces_for, _wait_until
 from pirateface.client.torrent.session import _get_session
-from pirateface.magnet import _wait_download
+from pirateface.magnet import _CHECKING, _wait_download
 
 _V1 = re.compile(r"[0-9a-f]{40}")
 _V2 = re.compile(r"[0-9a-f]{64}")
@@ -125,7 +125,9 @@ def fetch_model(model, files, fleet_dir, handles):
         placed = tuple(file for file, i in pairs if progress[i] >= fs.file_size(i))
         placed_paths = {file.path for file in placed}
         partials = []
-        for file, _i in pairs:
+        # A file still being checked has unknown bytes, not partial ones: record nothing for it this cycle.
+        checking = h.status().state in _CHECKING
+        for file, _i in [] if checking else pairs:
             if file.path in placed_paths:
                 continue
             partial_file = Path(fleet_dir) / ti.name() / file.path
