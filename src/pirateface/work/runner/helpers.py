@@ -24,5 +24,7 @@ def _job_size(job, max_bytes):
 
 def _said(answer, default):
     """The site's error text, or default. An answer body is JSON the site chose, so it is not guaranteed to be
-    an object: a string, a list or a number is a body this client can report but cannot read fields from."""
-    return answer.get("error", default) if isinstance(answer, dict) else default
+    an object: a string, a list or a number is a body this client can report but cannot read fields from.
+    An error key that is present but empty or null says nothing, so it is the default too."""
+    error = answer.get("error") if isinstance(answer, dict) else None
+    return error if isinstance(error, str) and error.strip() else default

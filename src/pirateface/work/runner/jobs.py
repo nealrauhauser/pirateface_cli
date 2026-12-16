@@ -102,9 +102,20 @@ def _process_job(
         with contextlib.suppress(Exception):
             _release(key, job, post=post)
         raise
+    return _submit(job, key, name, data, manifest, infohash, block_proofs, post=post)
+
+
+def _submit(job, key, name, data, manifest, infohash, block_proofs, *, post=None):
+    """Post one finished job. True if the site listed it (or holds it for review), False if it refused it;
+    raises WorkUnreachable when the site should be asked again, with the finished work kept."""
     status, answer = site.complete(key, job["leaseId"], data, manifest, block_proofs, post=post)
     if site.transient(status):
-        raise WorkUnreachable(f"could not submit the torrent: {_said(answer, 'the site could not be reached')}")
+        # Unlike a refused lease, this worker holds finished work: say so, and give the status the site sent.
+        code = f" ({status})" if status else ""
+        default = "the site sent no error message" if status else "the site could not be reached"
+        raise WorkUnreachable(
+            f"holding a finished job for {job['repoId']}: could not submit the torrent{code}: {_said(answer, default)}"
+        )
     # A 200 body answers only when the site served the request: ok with a known status and no error key.
     # Anything else (empty or non-dict body, error key, unexpected status) is not listed.
     if (
@@ -119,7 +130,8 @@ def _process_job(
         if answer.get("status") == "already_listed":
             print(f"    Already listed: {API}/{job['repoId']} ({answer.get('infohash', '')})")
         else:
-            ui.aligned([("listed", f"{API}/{job['repoId']}"), ("infohash", infohash)])
+            # approved and pending both list the torrent; show which one the site answered.
+            ui.aligned([("listed", f"{API}/{job['repoId']} ({answer['status']})"), ("infohash", infohash)])
         return True
     if status == 200:
         # The site answered 200 but not with a listing: a refused job. Release the lease and clear the
@@ -173,7 +185,8 @@ def _work_once(
             raise WorkUnreachable(f"lease refused (409): {_said(job, 'lease already held')}")
         raise LeaseHeld(f"lease refused (409): {_said(job, 'lease already held')}; no checkpoint here names it")
     if site.transient(status):
-        raise WorkUnreachable(f"lease refused ({status}): {_said(job, 'request failed')}")
+        # Nothing is held yet: this worker is only waiting for a job, and loses nothing by waiting.
+        raise WorkUnreachable(f"waiting for a job: lease refused ({status}): {_said(job, 'request failed')}")
     if status != 200:
         raise user.SeedError(f"lease refused ({status}): {(job or {}).get('error', 'request failed')}")
     return _process_job(job, key, trackers, name, max_bytes, max_download_rate, connections, threads=threads, post=post)
