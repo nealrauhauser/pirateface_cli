@@ -78,6 +78,33 @@ class PriorityHoldings(unittest.TestCase):
             self.assertEqual(decision.evictions, [])
             self.assertEqual([job.model.repo_id for job in decision.jobs], ["first"])
 
+    def test_a_partial_the_plan_still_wants_is_counted_once(self):
+        # The plan names nothing to evict (the usual case while it still wants the model): the partial's
+        # bytes already count as occupied, so its fetch needs only the bytes it does not hold yet.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partial = HeldFile("weights", "first", "first", "first", "first", 6, partial=True)
+            file_path(root, partial).parent.mkdir(parents=True)
+            file_path(root, partial).write_bytes(b"x" * 6)
+            plan = Plan(10, 10, (self.model("first"),), ())
+            decision = decide(plan, [partial], 10, root)
+            self.assertEqual(decision.skipped, [])
+            self.assertEqual([job.model.repo_id for job in decision.jobs], ["first"])
+
+    def test_a_partial_is_credited_with_what_is_on_disk_not_what_was_recorded(self):
+        # A partial recorded at its full length but holding 6 bytes: crediting the recorded 10 would let a
+        # later 4-byte file in, ending 4 bytes past the budget once the first fetch completes.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            partial = HeldFile("weights", "first", "first", "first", "first", 10, partial=True)
+            file_path(root, partial).parent.mkdir(parents=True)
+            file_path(root, partial).write_bytes(b"x" * 6)
+            small = PlanModel("second", "second", "", (PlanFile("weights", "second", 4, 0, 0),))
+            plan = Plan(10, 14, (self.model("first"), small), ())
+            decision = decide(plan, [partial], 10, root)
+            self.assertEqual([job.model.repo_id for job in decision.jobs], ["first"])
+            self.assertEqual([repo for repo, _, _ in decision.skipped], ["second"])
+
     def test_oversized_download_does_not_evict_anything(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

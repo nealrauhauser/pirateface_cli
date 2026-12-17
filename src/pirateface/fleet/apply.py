@@ -46,6 +46,16 @@ def decide(plan, held, budget_bytes, fleet_dir):
         ranks[model.infohash] = rank
         ranks[model.repo_id] = rank
     evict_pool.sort(key=lambda entry: ranks.get(entry.infohash, ranks.get(entry.repo_id, len(ranks))), reverse=True)
+    # What each held partial already holds on disk, counted the way occupied_bytes counts it: the fetch
+    # re-checks those bytes in place, so only the rest is new. Every held partial, not only the ones the
+    # plan's evict list names: a partial of a model the plan still wants is usually not in that list.
+    carried = {}
+    for entry in held:
+        if entry.partial and store.on_disk(fleet_dir, entry):
+            try:
+                carried[(entry.infohash, entry.path)] = store.allocated_bytes(store.file_path(fleet_dir, entry))
+            except OSError:
+                carried[(entry.infohash, entry.path)] = entry.size_bytes
     for rank, model in enumerate(plan.models):
         fitting = []
         for file in model.files:
@@ -56,7 +66,7 @@ def decide(plan, held, budget_bytes, fleet_dir):
             # fetch (download.py), so it is never evicted here, and only the bytes it does not yet hold
             # count against the budget.
             mine = [entry for entry in evict_pool if (entry.infohash, entry.path) == (model.infohash, file.path)]
-            need -= min(need, sum(entry.size_bytes for entry in mine))
+            need -= min(need, carried.get((model.infohash, file.path), 0))
             # Evict only when the file fits after the evictions: a file too big for the budget is
             # skipped without taking anything held down with it.
             evicting = []
