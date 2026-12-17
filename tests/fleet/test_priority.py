@@ -67,7 +67,7 @@ class PriorityHoldings(unittest.TestCase):
             self.assertEqual(decision.evictions, [old])
             self.assertEqual([job.model.repo_id for job in decision.jobs], ["first"])
 
-    def test_an_incomplete_file_can_still_be_replaced(self):
+    def test_an_incomplete_file_is_resumed_not_replaced(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.held(root, "first")
@@ -75,7 +75,7 @@ class PriorityHoldings(unittest.TestCase):
             file_path(root, partial).write_bytes(b"x" * 5)
             plan = Plan(10, 10, (self.model("first"),), ("first",))
             decision = decide(plan, [partial], 10, root)
-            self.assertEqual(decision.evictions, [partial])
+            self.assertEqual(decision.evictions, [])
             self.assertEqual([job.model.repo_id for job in decision.jobs], ["first"])
 
     def test_oversized_download_does_not_evict_anything(self):
