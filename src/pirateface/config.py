@@ -18,6 +18,11 @@ LISTEN = _LISTEN_OVERRIDE or ("127.0.0.1:0,[::1]:0" if SWARM_NO_INCOMING else "0
 METADATA_TIMEOUT = float(os.environ.get("PF_METADATA_TIMEOUT", "30"))
 STALL_TIMEOUT = float(os.environ.get("PF_STALL_TIMEOUT", "60"))
 PF_ONLY_STALL_TIMEOUT = float(os.environ.get("PF_ONLY_STALL_TIMEOUT", "600"))
+# smart-seed: a planned model whose fetch fails this many times in a row without adding STALL_MIN_PROGRESS bytes
+# is parked for STALL_PARK_SECONDS: decide() passes over it, so the budget it reserves goes to models that arrive.
+STALL_PARK_AFTER = int(os.environ.get("PF_STALL_PARK_AFTER", "3"))
+STALL_PARK_SECONDS = float(os.environ.get("PF_STALL_PARK_SECONDS", str(6 * 3600)))
+STALL_MIN_PROGRESS = 64 << 20  # 64 MiB: less than this in one attempt is no progress
 
 
 _ENV_RATE = os.environ.get("PF_MAX_UPLOAD_RATE")
