@@ -46,6 +46,11 @@ def _seconds(name, default):
 METADATA_TIMEOUT = _seconds("PF_METADATA_TIMEOUT", 30.0)
 STALL_TIMEOUT = _seconds("PF_STALL_TIMEOUT", 60.0)
 PF_ONLY_STALL_TIMEOUT = _seconds("PF_ONLY_STALL_TIMEOUT", 600.0)
+# smart-seed: a planned model whose fetch fails this many times in a row without adding STALL_MIN_PROGRESS bytes
+# is parked for STALL_PARK_SECONDS: decide() passes over it, so the budget it reserves goes to models that arrive.
+STALL_PARK_AFTER = max(1, int(_seconds("PF_STALL_PARK_AFTER", 3.0)))
+STALL_PARK_SECONDS = _seconds("PF_STALL_PARK_SECONDS", 6 * 3600.0)
+STALL_MIN_PROGRESS = 64 << 20  # 64 MiB: less than this in one attempt is no progress
 TIMEOUT_ERROR = _TIMEOUT_ERROR
 
 
