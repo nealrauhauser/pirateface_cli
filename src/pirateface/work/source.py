@@ -168,7 +168,9 @@ def _read_into(resp, view):
     try:
         return resp.readinto(view), None
     except (OSError, http.client.HTTPException) as e:  # reset, timeout, IncompleteRead
-        return 0, e
+        # Without its traceback: those frames hold view, and while they live the span's map stays exported,
+        # so closing it when the fetch gives up would raise BufferError instead of WorkUnreachable (#480).
+        return 0, e.with_traceback(None)
 
 
 def _direct(url, resp, headers):
