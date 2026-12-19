@@ -5,6 +5,7 @@ given; while that is alive the span's anonymous map stays exported and closing i
 """
 
 import http.client
+import io
 import unittest
 from unittest import mock
 
@@ -47,3 +48,35 @@ class SpanGivesUp(unittest.TestCase):
     def test_incomplete_reads_end_in_work_unreachable(self):
         with self.assertRaises(WorkUnreachable):
             self.read_with(http.client.IncompleteRead(b"", 1000))
+
+    def test_a_chunked_body_cut_short_ends_in_work_unreachable(self):
+        """http.client's chunked readinto catches the IncompleteRead and raises a new one, so the first is
+        chained as __context__ with a traceback of its own that still holds the slice."""
+
+        def cut_short(*_):
+            response = http.client.HTTPResponse(Socket(CHUNKED_CUT_SHORT))
+            response.begin()
+            return response
+
+        with (
+            mock.patch.object(source, "_discover", return_value=(("http://x/f", {}), 1000)),
+            mock.patch.object(source.Stream, "_connect", side_effect=cut_short),
+            mock.patch.object(source, "_backoff", return_value=0.0),
+        ):
+            stream = source.Stream("http://x/f", {}, "f.png", lambda *a: None, lambda *a: None, connections=1)
+            with stream, self.assertRaisesRegex(WorkUnreachable, r"f\.png: .*IncompleteRead"):
+                stream.read(16384)
+
+
+# A 206 whose chunked body promises 1024 bytes and ends after 10.
+CHUNKED_CUT_SHORT = b"HTTP/1.1 206 Partial Content\r\nTransfer-Encoding: chunked\r\n\r\n400\r\n" + b"x" * 10
+
+
+class Socket:
+    """Just enough of a socket for http.client.HTTPResponse to read a canned reply."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def makefile(self, mode):
+        return io.BytesIO(self.data)
