@@ -105,6 +105,9 @@ class LocalSite:
                 site.plans += self.path.endswith("/plan")
                 self.answer(200, json.dumps(plan).encode())
 
+            def do_HEAD(self):
+                self.answer(200, b"")
+
             def do_GET(self):
                 if self.path in site.hang:
                     site.released.wait()

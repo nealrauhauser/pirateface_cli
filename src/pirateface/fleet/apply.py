@@ -72,14 +72,6 @@ class Stalls:
         return {infohash: until for infohash, until in self._until.items() if until > now}
 
 
-def _parked_short(entry, parked, incomplete):
-    """A parked model's file that is not whole: a partial, or a download a check found short. A download pf never
-    checked may be whole, and stays."""
-    if entry.infohash not in parked or not entry.partial:
-        return False
-    return not entry.full_bytes or (entry.infohash, entry.path) in incomplete
-
-
 def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incomplete=(), parked=None):
     """The fetch jobs and evictions this plan needs, in plan order (the plan's priority order).
 
@@ -94,8 +86,8 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incompl
     `reserve` bytes stay free for models built here: a download that would use them is dropped from the decision,
     together with its evictions, so a reserve can never cause an eviction.
     `parked` (infohash -> until, from Stalls.parked) names models whose recent fetches downloaded nothing: their
-    missing files are neither fetched nor counted against the budget this cycle. Their unfinished files may be
-    evicted for other files, named by the plan or not; their finished files are kept like any other."""
+    missing files are neither fetched nor counted against the budget this cycle. What is held of them is kept or
+    evicted by the same rules as any other file."""
     decision = Decision()
     parked = parked or {}
     # Partials are on disk but unusable: the plan must still ask the worker to fetch them.
@@ -106,13 +98,8 @@ def decide(plan, held, budget_bytes, fleet_dir, protected=(), reserve=0, incompl
         entry
         for entry in held
         if entry.infohash not in protected
-        and (
-            (
-                (entry.infohash, entry.path) in (incomplete if entry.full_bytes else named)
-                and (entry.stalled or not entry.full_bytes)
-            )
-            or _parked_short(entry, parked, incomplete)
-        )
+        and (entry.infohash, entry.path) in (incomplete if entry.full_bytes else named)
+        and (entry.stalled or not entry.full_bytes)
     ]
     # The plan's evict list is a set of candidates, not a drop list: order it least priority first
     # (superseded files the plan no longer lists, then the last-ranked models), so the minimum needed

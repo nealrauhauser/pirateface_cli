@@ -765,14 +765,15 @@ def _downloaded(client, infohash):
 
 
 def _online():
-    """Whether the site and Hugging Face both answer. Any HTTP status counts: a refusal is an answer, so a model
-    that does not arrive while both answer is stuck, not cut off."""
+    """Whether the site and Hugging Face both answer. A refusal is an answer, so a model that does not arrive while
+    both answer is stuck, not cut off. A status of 500 or more is none: a CDN sends it for a server that is down."""
     for url in (f"{config.API}/api/trackers", f"{HF}/"):
         try:
             with request(url, ONLINE_TIMEOUT, method="HEAD"):
                 pass
-        except urllib.error.HTTPError:
-            continue
+        except urllib.error.HTTPError as e:
+            if e.code >= 500:
+                return False
         except Exception:  # no connection, a timeout, a DNS failure: offline
             return False
     return True
@@ -781,7 +782,7 @@ def _online():
 def _count_stalls(outcomes):
     """Count one pass's fetches toward parking. A failure counts only when another model of the pass downloaded,
     or pf is online: an outage fails every model alike, and must not park them for hours."""
-    if not outcomes:
+    if not outcomes or not _STALLS.after:  # 0: parking is off
         return
     parked, counted = _STALLS.record_pass([(m.infohash, ok) for m, ok in outcomes], _online, time.time())
     for model, _ok in outcomes:
