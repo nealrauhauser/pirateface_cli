@@ -9,8 +9,9 @@ from unittest import mock
 import libtorrent as lt
 
 from pirateface.client.files import _file_index
-from pirateface.fleet import runner
+from pirateface.fleet import hash_trees, runner
 from pirateface.fleet.store import HeldFile, Store
+from tests.fleet.local_site import listening_session
 
 
 def _held(infohash, name="Name", path="x.bin", size=4, partial=False, repo="org/Name"):
@@ -47,7 +48,7 @@ class ResumeHeldTests(unittest.TestCase):
         self.held = Store(self.fleet)
         self.held.entries = [_held(self.ih, size=len(self.payload))]
         self.handles = {}
-        self.session = lt.session(
+        self.session = listening_session(
             {
                 "listen_interfaces": "127.0.0.1:0",
                 "enable_dht": False,
@@ -59,13 +60,13 @@ class ResumeHeldTests(unittest.TestCase):
 
     def tearDown(self):
         for h in self.handles.values():
-            self.session.remove_torrent(h)
+            self.session.remove_torrent(h.raw)
         del self.session
         self.tmp.cleanup()
 
     def resume(self, data):
         with (
-            mock.patch.object(runner, "_get_session", return_value=self.session),
+            mock.patch.object(hash_trees, "_get_session", return_value=self.session),
             mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
             mock.patch("pirateface.fleet.download.api.download", return_value=None),
             mock.patch("pirateface.fleet.download.api.torrent_file", return_value=data),

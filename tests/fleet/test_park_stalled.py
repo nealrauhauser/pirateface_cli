@@ -209,11 +209,14 @@ class _Handle:
 class _Client:
     """A client whose fetch fails after `arrived` bytes came in, having reserved the files' whole size on disk."""
 
+    downloads = 4
+
     def __init__(self, fleet_dir, arrived):
         self.fleet_dir, self.arrived = fleet_dir, arrived
         self.handles = {}
 
-    def fetch(self, model, files, started):
+    def fetching(self, model, files, _sharing, started):
+        yield False
         self.handles[model.infohash] = handle = _Handle(0)
         started("big", files)
         for file in files:  # reserved up front, as libtorrent and qBittorrent do: blocks on disk, no payload
@@ -234,7 +237,7 @@ class ProgressIsDownloadedBytes(unittest.TestCase):
             big = model("big", 4096)
             client = _Client(root, arrived)
             with mock.patch("builtins.print"):
-                return runner._fetch(FetchJob(big, big.files), Store(root), client)
+                return runner._fetch_all([FetchJob(big, big.files)], Store(root), client)[0][1]
 
     def test_space_reserved_on_disk_is_not_progress(self):
         self.assertFalse(self.fetch(0))

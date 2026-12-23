@@ -54,7 +54,14 @@ class Case(unittest.TestCase):
         manifest = site.root / "cache" / "fleet" / "state.json"
         if not manifest.exists():
             return {}
-        return {entry["path"]: not entry["partial"] for entry in json.loads(manifest.read_text())["entries"]}
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                return {entry["path"]: not entry["partial"] for entry in json.loads(manifest.read_text())["entries"]}
+            except PermissionError:  # Windows, at the moment pf replaces it
+                if time.monotonic() > deadline:
+                    raise
+            time.sleep(0.01)
 
     def wait_until_held(self, site, expected):
         deadline = time.monotonic() + 40
@@ -76,11 +83,13 @@ class UnfinishedDownload(Case):
             {"org/big": ["big.bin"], "org/new": ["new.bin"]},
         )
         site.cut = 3 * MB
+        both, site.models = site.models, site.models[:1]  # not the new one yet: pf downloads several at once
         pf = self.start(site)
         self.wait_for(lambda: site.sent and self.on_disk(site) > 2 * MB)
         pf.kill()
         pf.wait()
         site.cut, site.sent = None, 0
+        site.models = both
         site.released.set()
         return site
 
@@ -124,6 +133,16 @@ class UnfinishedDownload(Case):
         site.released.set()
         self.read_until(self.start(site, "--budget", "6100K"), "org/big  1 file")
         self.wait_until_held(site, {"big.bin": True})
+
+    @unittest.skipUnless(os.name == "nt", "only Windows refuses to replace a file that is open")
+    def test_it_goes_on_when_another_program_reads_the_manifest_for_a_moment(self):
+        site = self.killed_halfway()
+        fleet = site.root / "cache" / "fleet"
+        with (fleet / "state.json").open():
+            self.start(site)
+            self.wait_for(lambda: any(fleet.glob(".*.part")))  # the new manifest, waiting to take its place
+            time.sleep(0.3)
+        self.wait_until_held(site, {"big.bin": True, "new.bin": True})
 
     def test_pf_0_3_14_still_reads_the_manifest(self):
         site = self.killed_halfway()
@@ -194,6 +213,7 @@ class CompleteFiles(Case):
             {"org/new": ["new.bin"]},
         )
         site.cut, site.cut_path = MB, "b.bin"
+        new = site.models.pop()  # not yet: pf downloads several at once
         pf = self.start(site)
         file = site.root / "cache" / "fleet" / site.models[0]["infohash"] / "model-0" / "a.bin"
         whole = (site.root / "web" / "model-0" / "a.bin").read_bytes()
@@ -202,7 +222,8 @@ class CompleteFiles(Case):
         pf.wait()
         site.cut = None
         site.released.set()
-        site.torrent = f"/api/torrents/{site.models.pop(0)['infohash']}.torrent"
+        site.torrent = f"/api/torrents/{site.models[0]['infohash']}.torrent"
+        site.models = [new]
         return site, file
 
     def test_a_smaller_budget_gives_up_the_incomplete_shard_and_keeps_the_whole_one(self):
@@ -236,7 +257,7 @@ class Output(Case):
         pf = self.start(site, "--budget", "3M")
         self.read_until(pf, "looking up 2 held torrents")  # before the site answers
         site.released.set()
-        shown = self.read_until(pf, "left of the budget", "seeding the 2 files")
+        shown = self.read_until(pf, "left of the budget", "2 files (0.00 GB) from the last run are checked and ready")
         self.assertIn("2 more wanted files do not fit", shown)
         self.assertNotIn("skipped", shown)
 
@@ -271,6 +292,17 @@ class CtrlC(Case):
         pf.send_signal(signal.SIGINT)
         pf.wait(3)
         self.assertNotIn(b"Traceback", pf.stdout.read())
+
+    def test_sigterm_ends_the_wait_for_a_tracker(self):
+        site = LocalSite(self, {"org/one": {"one.bin": noise(MB), "x": b"x"}})
+        pf = self.start(site, tracker=True)
+        self.wait_for(lambda: self.held(site).get("one.bin") and site.announced)
+        pf.send_signal(signal.SIGINT)
+        self.read_until(pf, "press Ctrl-C again")
+        time.sleep(1)
+        self.assertIsNone(pf.poll())
+        pf.terminate()
+        self.assertEqual(pf.wait(3), -signal.SIGTERM)
 
 
 if __name__ == "__main__":

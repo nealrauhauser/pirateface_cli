@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 import libtorrent as lt
 
 from pirateface import cli
-from pirateface.fleet import account, builder, heartbeat, store
+from pirateface.fleet import account, builder, hash_trees, heartbeat, store
 from pirateface.fleet import plan as smart_plan
 from pirateface.fleet import runner as fleet
 from pirateface.fleet.apply import decide
@@ -23,6 +23,7 @@ from pirateface.fleet.plan import Plan, PlanFile, PlanModel
 from pirateface.seed import user
 from pirateface.work import checkpoint, keep, runner, site, source, state
 from pirateface.work.errors import WorkUnreachable
+from tests.fleet.local_site import listening_session
 
 MIB = 1 << 20
 
@@ -31,7 +32,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         self.fleet = root / "fleet"
-        self.session = lt.session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False})
+        self.session = listening_session({"listen_interfaces": "127.0.0.1:0", "enable_dht": False, "enable_lsd": False})
         for target, name, value in (
             (checkpoint, "STATE_FILE", root / "work-lease.json"),
             (user, "YES", True),
@@ -42,8 +43,7 @@ class SeedWhatIsBuilt(unittest.TestCase):
             (heartbeat, "start", Mock()),
             (account, "start", Mock()),
             (account, "_get_session", lambda: self.session),
-            (fleet, "_get_session", lambda: self.session),
-            (keep, "_get_session", lambda: self.session),
+            (hash_trees, "_get_session", lambda: self.session),
         ):
             self.enterContext(patch.object(target, name, value))
         for name in ("download", "torrent_file", "torrent_status"):
