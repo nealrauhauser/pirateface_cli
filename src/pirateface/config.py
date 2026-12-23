@@ -73,6 +73,8 @@ def _count(name, default):
 # only when pf is online (runner._count_stalls), so an outage parks nothing.
 STALL_PARK_AFTER = _count("PF_STALL_PARK_AFTER", 3)  # 0 turns parking off
 STALL_PARK_SECONDS = _seconds("PF_STALL_PARK_SECONDS", 6 * 3600.0)
+# smart-seed: plan models this node never fetches, by repo id or infohash, comma-separated (fleet/plan.py)
+SMART_SEED_SKIP = frozenset(s.strip().lower() for s in os.environ.get("PF_SMART_SEED_SKIP", "").split(",") if s.strip())
 TIMEOUT_ERROR = _TIMEOUT_ERROR
 
 
