@@ -280,10 +280,7 @@ def _seed(args, fleet_dir, held, client, stats, node, name, builder):
             with contextlib.suppress(OSError):
                 builder.keeper.room()  # drops what is gone or damaged: a node that takes no jobs checks nothing else
             builder.wait(POLL_SECONDS)
-    try:
-        current = plan.fetch(args.budget, held.held_roots(), node, name)
-    except plan.Unavailable as e:
-        sys.exit(f"error: {e}")
+    current = _first_plan(args, held, stats, node, name, builder)
     plan_box["plan"] = current
     ui.aligned(
         [
@@ -295,6 +292,26 @@ def _seed(args, fleet_dir, held, client, stats, node, name, builder):
         ]
     )
     _loop(args, fleet_dir, held, current, client, live, plan_box, stats, node, name, builder)
+
+
+def _first_plan(args, held, stats, node, name, builder):
+    """The first plan, asked for until one arrives. A node that has to restart while the site answers 5xx or
+    cannot be reached must not exit: what it holds is being seeded already, and a supervisor that restarts it
+    would only repeat the check of everything held. The pauses are the ones the loop uses after a failure."""
+    backoff = BACKOFF_START
+    wait = builder.wait if builder else time.sleep
+    while True:
+        try:
+            return plan.fetch(args.budget, held.held_roots(), node, name)
+        except plan.Unavailable as e:
+            print(
+                f"[pirateface] smart-seed: {e}; what is held stays seeded. Asking again in {backoff} s.",
+                file=sys.stderr,
+            )
+            if stats:
+                stats.phase("retry", backoff)
+            wait(backoff)
+            backoff = min(backoff * 2, BACKOFF_CAP)
 
 
 def _count(entries):
