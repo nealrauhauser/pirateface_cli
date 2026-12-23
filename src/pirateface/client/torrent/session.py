@@ -6,6 +6,8 @@ Split from torrent.py.
 import atexit
 import contextlib
 import shutil
+import signal
+import sys
 from pathlib import Path
 
 import libtorrent as lt
@@ -13,7 +15,7 @@ import libtorrent as lt
 from pirateface import config
 from pirateface._internal.http import user_agent as _user_agent
 from pirateface.client import alerts
-from pirateface.client.torrent.state import _handles, _lock
+from pirateface.client.torrent.state import CACHE_DIR, _handles, _lock
 
 _session = None
 
@@ -33,6 +35,8 @@ def _get_session():
             # The torrent goes "finished" between files and drops the web seed; reconnect in 2s, not 30s.
             # Keep close_redundant_connections on: idle web seeds otherwise never request the next file.
             "urlseed_wait_retry": 2,
+            # libtorrent keeps 5 active seeds by default and pauses the others, even in the middle of an upload.
+            "active_seeds": -1,
             # The tracker hands out a 60s interval to peers that are moving data; libtorrent's default floor is 300s.
             "min_announce_interval": 60,
             # The session destructor waits on UPnP unmapping the router port, which can take 20s+ and outlast Ctrl-C.
@@ -78,14 +82,13 @@ def _cleanup():
             handles = [h for h in _handles.values() if isinstance(h, lt.torrent_handle)]
         finally:
             _lock.release()
+    downloads = CACHE_DIR / "downloads"
     for h in handles:
         with contextlib.suppress(Exception):
-            path = Path(h.status().save_path) / h.torrent_file().name()
+            save_path = Path(h.status().save_path)
             _session.remove_torrent(h)
-            if path.is_dir():
-                shutil.rmtree(path, ignore_errors=True)
-            else:
-                path.unlink(missing_ok=True)
+            if save_path.parent == downloads:
+                shutil.rmtree(save_path, ignore_errors=True)
     close()
 
 
@@ -103,6 +106,23 @@ def close():
         pass  # Ctrl-C landing in the pump join at exit
     finally:
         _session = None
+
+
+def goodbye():
+    """After Ctrl-C, before pf says it stopped: end the session here, where the wait can be explained. libtorrent tells
+    every tracker that its torrents stop, and gives a slow tracker 5 seconds."""
+    if _session is None:
+        return
+    with contextlib.suppress(ValueError):  # not in the main thread
+        # Python runs no handler of its own while libtorrent shuts down: this lets a second Ctrl-C end the process.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+    if _session.get_torrents():
+        print(
+            "\nStopping: telling the trackers, which can take some seconds. Complete files and pieces are kept; "
+            "press Ctrl-C again to stop at once.",
+            file=sys.stderr,
+        )
+    close()
 
 
 def _forget(repo_id, handle):

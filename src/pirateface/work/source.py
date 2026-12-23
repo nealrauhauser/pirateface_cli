@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import hashlib
 import http.client
+import math
 import mmap
 import os
 import re
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from pirateface._internal.http import SAME_HOST_AUTH
+from pirateface._internal.http import SAME_HOST_AUTH, retryable_status
 from pirateface._internal.http import open_request as _http_open_request
 from pirateface._internal.http import request_json as _http_request_json
 from pirateface._internal.http import user_agent as _user_agent
@@ -26,6 +27,7 @@ ATTEMPTS = 3
 # Waiting is the whole answer for these: the same set client/api.py treats as "an outage, not an answer".
 WAIT_FOR = {408, 425, 429, 503}
 MAX_WAIT = 300.0
+PUBLIC_CHECK_WAIT = 30.0  # the longest pause before asking again whether a repo is public: the job is leased meanwhile
 TIMEOUT = 60
 CDN_TIMEOUT = 5
 CONNECTIONS = 4
@@ -35,7 +37,7 @@ SPAN = 32 << 20
 _CONTENT_RANGE = re.compile(r"bytes (\d+)-(\d+)/(\d+)")
 
 
-def ensure_public_repo(repo, revision):
+def _check_public(repo, revision):
     """Refuse a gated or private repo before any file bytes are downloaded.
 
     The check is unauthenticated on purpose: the worker's HF_TOKEN must never decide whether a repo
@@ -52,7 +54,8 @@ def ensure_public_repo(repo, revision):
         _, data = _http_request_json(url, TIMEOUT, headers=headers, policy=SAME_HOST_AUTH)
     except urllib.error.HTTPError as e:
         raise WorkUnreachable(
-            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified"
+            f"could not verify {repo} is public (HTTP {e.code}); refusing to stream unverified",
+            status=e.code,
         ) from e
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as e:
         raise WorkUnreachable(f"could not verify {repo} is public ({e}); refusing to stream unverified") from e
@@ -60,6 +63,23 @@ def ensure_public_repo(repo, revision):
         raise WorkUnreachable(f"could not verify {repo} is public (unexpected body); refusing to stream unverified")
     if data.get("gated") or data.get("private"):
         raise WorkError(f"{repo} is gated or private; refusing to stream it")
+
+
+def ensure_public_repo(repo, revision):
+    """_check_public(), tried up to ATTEMPTS times when the failure is temporary. A Retry-After longer than
+    PUBLIC_CHECK_WAIT is not waited out: the failure is raised at once."""
+    deadline = time.monotonic() + ATTEMPTS * TIMEOUT  # nothing renews the lease during this check
+    for attempt in range(ATTEMPTS):
+        try:
+            return _check_public(repo, revision)
+        except WorkUnreachable as e:
+            delay = _wait(e.__cause__, attempt)
+            refused = e.status and not retryable_status(e.status)
+            late = delay > PUBLIC_CHECK_WAIT or time.monotonic() + delay > deadline
+            if refused or late or attempt == ATTEMPTS - 1:
+                raise
+            print(f"    {e}. Checking again in {delay:g} s.")
+        time.sleep(delay)
 
 
 class RateLimiter:
@@ -110,8 +130,15 @@ def _wait(error, attempt):
     return _backoff(attempt)
 
 
+def _whole(start, end):
+    """True when bytes start..end are a whole file: only a file shorter than SPAN has a first span this short."""
+    return start == 0 and end < SPAN - 1
+
+
 def _checked(resp, path, start, end):
     """The file's full length, after checking that resp serves bytes start..end."""
+    if _whole(start, end) and resp.status == 200 and resp.headers.get("Content-Length"):
+        return int(resp.headers["Content-Length"])
     if resp.status != 206:
         raise WorkError(f"{path}: Hugging Face would not serve the download from byte {start}")
     match = _CONTENT_RANGE.fullmatch(resp.headers.get("Content-Range") or "")
@@ -151,11 +178,13 @@ def _gave_up(path, last):
 
 def _open(url, headers, path, start, end, timeout, pause):
     """(response, the file's full length) for bytes start..end, retrying the connection."""
-    headers = headers | {"Range": f"bytes={start}-{end}"}
+    if not _whole(start, end):  # a range that ends a small file can stall before its last byte on Hugging Face
+        headers = headers | {"Range": f"bytes={start}-{end}"}
     for attempt in range(ATTEMPTS):
         try:
             return _open_once(url, headers, path, start, end, timeout)
-        except (urllib.error.URLError, TimeoutError) as e:  # HTTPError is a URLError
+        except (OSError, http.client.HTTPException) as e:
+            # urllib can raise RemoteDisconnected directly while waiting for the response headers.
             last = e
             delay = _retry_delay(e, attempt, path)
             if attempt < ATTEMPTS - 1:  # the last attempt has nothing left to wait for
@@ -185,12 +214,18 @@ def _direct(url, resp, headers):
 
 
 def _discover(url, headers, path, offset, expected_size, pause):
-    """(direct CDN URL and headers, file length) from a probe request for the first span."""
+    """(direct CDN URL and headers, file length, the open response for the first span), from the request for that
+    span. There is no response when nothing is left to request."""
     if expected_size is not None and offset >= expected_size:
-        return (url, headers), expected_size
-    resp, length = _open(url, headers, path, offset, offset + SPAN - 1, TIMEOUT, pause)
-    resp.close()
-    return _direct(url, resp, headers), length
+        return (url, headers), expected_size, None
+    end = min(offset + SPAN, expected_size or math.inf) - 1
+    resp, length = _open(url, headers, path, offset, end, TIMEOUT, pause)
+    direct = _direct(url, resp, headers)
+    if direct[0] != url:
+        # The wait for Hugging Face needed TIMEOUT; this body is a CDN read and gets the CDN stall timeout.
+        with contextlib.suppress(AttributeError):  # a private attribute: without it a stall only waits longer
+            resp.fp.raw._sock.settimeout(CDN_TIMEOUT)
+    return direct, length, resp
 
 
 def _span_ranges(offset, length):
@@ -211,7 +246,8 @@ class Stream:
     """One file. read(n) returns exactly n bytes until the end (the builder hashes each read as one
     16 KiB leaf), hashes what it returns, and reports the total when it ends. connections threads fetch it as
     SPAN-sized HTTP Range requests from the CDN link the first request was redirected to, up to connections
-    spans ahead of read(). A connection that drops part way is reopened where it stopped."""
+    spans ahead of read(). The first request's body is the first span. A connection that drops part way is
+    reopened where it stopped."""
 
     def __init__(
         self,
@@ -228,14 +264,21 @@ class Stream:
     ):
         self.url, self.headers, self.path, self.on_read, self.on_end = url, headers, path, on_read, on_end
         self.rate_limiter = rate_limiter
+        self.sink = None  # set by pf work --seed: also gets every byte read() returns, in order
         self.sha, self.size, self.ended = sha or hashlib.sha256(), offset, False
         self.expected = expected_size
         self._stop = threading.Event()
-        self._direct, self.length = _discover(url, headers, path, offset, expected_size, self._pause)
-        self._spans = _span_ranges(offset, self.length)
-        self._pool = concurrent.futures.ThreadPoolExecutor(connections, thread_name_prefix="pf-fetch")
-        self._ahead = collections.deque()
-        for _ in range(connections):
+        self._direct, self.length, first = _discover(url, headers, path, offset, expected_size, self._pause)
+        try:
+            self._spans = _span_ranges(offset, self.length)
+            self._pool = concurrent.futures.ThreadPoolExecutor(connections, thread_name_prefix="pf-fetch")
+            self._ahead = collections.deque()
+            self._submit(first)
+        except BaseException:
+            if first is not None:
+                first.close()
+            raise
+        for _ in range(connections - 1):
             self._submit()
         self._chunk, self._at, self._error = b"", 0, None
 
@@ -245,15 +288,20 @@ class Stream:
     def __exit__(self, *exc):
         self._stop.set()
         self._pool.shutdown(wait=False, cancel_futures=True)
+        if self.sink is not None:
+            self.sink.close()
 
     def _pause(self, seconds):
         if self._stop.wait(seconds):
             raise _Stopped
 
-    def _submit(self):
+    def _submit(self, resp=None):
         span = next(self._spans, None)
         if span is not None:
-            self._ahead.append(self._pool.submit(self._fetch, *span))
+            future = self._pool.submit(self._fetch, *span, resp)
+            if resp is not None:
+                future.add_done_callback(lambda _: resp.close())  # a cancelled fetch never runs to close it
+            self._ahead.append(future)
 
     def _connect(self, start, end):
         """A response for bytes start..end, from the CDN link while it lasts."""
@@ -265,10 +313,10 @@ class Stream:
         self._direct = _direct(self.url, resp, self.headers)
         return resp
 
-    def _fetch(self, start, end):
-        """Bytes start..end of the file, read in place into an anonymous map (only written pages are resident).
-        A connection that drops is reopened where it stopped."""
-        buf, filled, drops, resp = _anonymous_map(end - start + 1), 0, 0, None
+    def _fetch(self, start, end, resp):
+        """Bytes start..end of the file, read in place into an anonymous map (only written pages are resident),
+        from resp if it is already serving them. A connection that drops is reopened where it stopped."""
+        buf, filled, drops = _anonymous_map(end - start + 1), 0, 0
         try:
             with memoryview(buf) as view:
                 while filled < len(buf):
@@ -341,6 +389,8 @@ class Stream:
         if buf:
             self.size += len(buf)
             self.sha.update(buf)
+            if self.sink is not None:
+                self.sink.write(buf)
             self.on_read(len(buf))
         elif not self.ended:
             self._finish()

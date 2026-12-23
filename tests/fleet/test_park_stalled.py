@@ -1,32 +1,49 @@
 """A planned model that keeps stalling must not hold the budget the rest of the plan needs.
 
-    uv run --frozen python -m unittest discover -s tests -t . -p "*.py" -v
+    uv run --frozen python -m unittest tests.fleet.test_park_stalled -v
 
 Seen on a node: the plan's top model was a 287 GB repo with no seeders that could only come from the web
 seed, which was rate-limited. Every cycle its fetch stalled with nothing added, and decide() still reserved
 the bytes its missing files need, so every other planned file was skipped for lack of budget.
 
-Stalls (pure, clock supplied) parks a model after N fetches in a row without progress; decide() passes
-over parked models: their missing files are neither fetched nor reserved, and what they hold stays held.
+Stalls (pure, clock supplied) parks a model after N passes in a row in which its fetch downloaded nothing; decide()
+passes over parked models: their missing files are neither fetched nor reserved, their unfinished files may go
+for other files, and their finished files stay.
 
-What a mistake in this file costs: a node idling on one unreachable model (too eager to keep it), or a model
-that is downloading slowly being dropped from the plan (too eager to park it).
+What a mistake in this file costs: a node idling on one unreachable model (too eager to keep it), a model that is
+downloading slowly being dropped from the plan (too eager to park it), or a network outage parking every model for
+hours (counting failures that were never the model's).
 """
 
 import os
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from pirateface import config
-from pirateface.fleet.apply import Stalls, decide
+from pirateface.fleet import runner
+from pirateface.fleet.apply import FetchJob, Stalls, decide
+from pirateface.fleet.download import FetchError
 from pirateface.fleet.plan import Plan, PlanFile, PlanModel
-from pirateface.fleet.store import HeldFile, file_path
+from pirateface.fleet.store import HeldFile, Store, file_path
 
 
 def model(name, size):
     return PlanModel(name, name, "", (PlanFile("weights", name, size, 0, 0),))
+
+
+def on_disk(root, entry, size):
+    target = file_path(root, entry)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"x" * size)
+    return entry
+
+
+def never(*_args):
+    raise AssertionError("asked whether pf is online when the pass already said so")
 
 
 class StallsParkAfterRepeatedNoProgress(unittest.TestCase):
@@ -67,6 +84,42 @@ class StallsParkAfterRepeatedNoProgress(unittest.TestCase):
         self.assertEqual(stalls.parked(10), {})
 
 
+class AnOutageParksNothing(unittest.TestCase):
+    """The review's simulation: three planned models, the network goes away, every fetch fails. On the old rule all
+    three were parked on the third pass, about three minutes in, and stayed parked for six hours."""
+
+    def test_three_offline_passes_park_nothing(self):
+        stalls = Stalls(3, 6 * 3600)
+        for t in (0, 60, 120, 180, 240):
+            parked, counted = stalls.record_pass([("a", False), ("b", False), ("c", False)], lambda: False, t)
+            self.assertEqual((parked, counted), ({}, False))
+        self.assertEqual(stalls.parked(300), {})
+
+    def test_the_outage_leaves_no_count_behind(self):
+        stalls = Stalls(3, 100)
+        for t in range(5):
+            stalls.record_pass([("a", False)], lambda: False, t)
+        stalls.record_pass([("a", False)], lambda: True, 10)
+        stalls.record_pass([("a", False)], lambda: True, 11)
+        self.assertEqual(stalls.parked(12), {})  # two counted failures, not seven
+
+    def test_online_and_nothing_arrives_counts(self):
+        stalls = Stalls(3, 100)
+        for t in (0, 1):
+            self.assertEqual(stalls.record_pass([("a", False)], lambda: True, t), ({}, True))
+        self.assertEqual(stalls.record_pass([("a", False)], lambda: True, 2), ({"a": 102}, True))
+
+    def test_another_model_downloading_counts_without_asking(self):
+        stalls = Stalls(1, 100)
+        parked, counted = stalls.record_pass([("a", False), ("b", True)], never, 0)
+        self.assertEqual((parked, counted), ({"a": 100}, True))
+
+    def test_a_pass_with_no_failure_does_not_ask(self):
+        stalls = Stalls(1, 100)
+        self.assertEqual(stalls.record_pass([("a", True)], never, 0), ({}, True))
+        self.assertEqual(stalls.record_pass([], never, 0), ({}, False))
+
+
 class ParkSettingsFromTheEnvironment(unittest.TestCase):
     def count(self, raw):
         env = {} if raw is None else {"PF_STALL_PARK_AFTER": raw}
@@ -95,28 +148,147 @@ class DecidePassesOverParkedModels(unittest.TestCase):
             plan = Plan(10, 20, (model("big", 10), model("small", 5)), ())
             stuck = decide(plan, [], 10, root)
             self.assertEqual([job.model.repo_id for job in stuck.jobs], ["big"])
-            freed = decide(plan, [], 10, root, {"big": 999})
+            freed = decide(plan, [], 10, root, parked={"big": 999})
             self.assertEqual([job.model.repo_id for job in freed.jobs], ["small"])
-            self.assertEqual(freed.skipped[0][0], "big")
-            self.assertIsNone(freed.skipped[0][1])
 
-    def test_a_parked_models_held_files_stay_counted_and_kept(self):
+    def test_a_parked_models_partial_goes_for_another_file_unnamed(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            entry = HeldFile("weights", "big", "big", "big", "big", 6, partial=True)
-            target = file_path(root, entry)
-            target.parent.mkdir(parents=True)
-            target.write_bytes(b"x" * 6)
-            plan = Plan(10, 20, (model("big", 10), model("small", 5), model("tiny", 4)), ("big",))
-            decision = decide(plan, [entry], 10, root, {"big": 999})
-            self.assertEqual(decision.evictions, [])
-            self.assertEqual([job.model.repo_id for job in decision.jobs], ["tiny"])
+            partial = on_disk(root, HeldFile("weights", "big", "big", "big", "big", 6, partial=True), 6)
+            plan = Plan(10, 20, (model("big", 10), model("small", 5)), ())  # the plan names nothing to evict
+            kept = decide(plan, [partial], 10, root)
+            self.assertEqual(kept.evictions, [])
+            parked = decide(plan, [partial], 10, root, parked={"big": 999})
+            self.assertEqual(parked.evictions, [partial])
+            self.assertEqual([job.model.repo_id for job in parked.jobs], ["small"])
+
+    def test_a_parked_models_short_download_goes_too(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            short = HeldFile("weights", "big", "big", "big", "big", 0, partial=True, full_bytes=10)
+            short = on_disk(root, short, 6)
+            plan = Plan(10, 20, (model("big", 10), model("small", 5)), ())
+            parked = decide(plan, [short], 10, root, incomplete={("big", "weights")}, parked={"big": 999})
+            self.assertEqual(parked.evictions, [short])
+
+    def test_an_unchecked_download_of_a_parked_model_stays(self):
+        # pf could not check it, so it may be whole: the same caution decide() applies to any unfinished download
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unchecked = HeldFile("weights", "big", "big", "big", "big", 0, partial=True, full_bytes=10)
+            unchecked = on_disk(root, unchecked, 6)
+            plan = Plan(10, 20, (model("big", 10), model("small", 5)), ())
+            parked = decide(plan, [unchecked], 10, root, parked={"big": 999})
+            self.assertEqual(parked.evictions, [])
+
+    def test_a_parked_models_finished_file_stays(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            two = PlanModel("big", "big", "", (PlanFile("a", "a", 6, 0, 0), PlanFile("b", "b", 6, 0, 0)))
+            done = on_disk(root, HeldFile("a", "a", "big", "big", "big", 6), 6)
+            plan = Plan(10, 20, (two, model("small", 5)), ())
+            parked = decide(plan, [done], 10, root, parked={"big": 999})
+            self.assertEqual(parked.evictions, [])
+            self.assertEqual(parked.jobs, [])  # small needs 5, only 4 are left, and the finished file is kept
 
     def test_no_parked_argument_is_the_old_behaviour(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             plan = Plan(10, 20, (model("big", 10), model("small", 5)), ())
-            self.assertEqual(decide(plan, [], 10, root).jobs, decide(plan, [], 10, root, {}).jobs)
+            self.assertEqual(decide(plan, [], 10, root).jobs, decide(plan, [], 10, root, parked={}).jobs)
+
+
+class _Handle:
+    def __init__(self, downloaded):
+        self.downloaded = downloaded
+
+    def status(self):
+        return SimpleNamespace(all_time_download=self.downloaded)
+
+
+class _Client:
+    """A client whose fetch fails after `arrived` bytes came in, having reserved the files' whole size on disk."""
+
+    def __init__(self, fleet_dir, arrived):
+        self.fleet_dir, self.arrived = fleet_dir, arrived
+        self.handles = {}
+
+    def fetch(self, model, files, started):
+        self.handles[model.infohash] = handle = _Handle(0)
+        started("big", files)
+        for file in files:  # reserved up front, as libtorrent and qBittorrent do: blocks on disk, no payload
+            target = Path(self.fleet_dir) / model.infohash / "big" / file.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"\0" * file.size_bytes)
+        handle.downloaded += self.arrived
+        raise FetchError(f"{model.repo_id}: the swarm stalled")
+
+    def release(self, infohash):
+        self.handles.pop(infohash, None)
+
+
+class ProgressIsDownloadedBytes(unittest.TestCase):
+    def fetch(self, arrived):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            big = model("big", 4096)
+            client = _Client(root, arrived)
+            with mock.patch("builtins.print"):
+                return runner._fetch(FetchJob(big, big.files), Store(root), client)
+
+    def test_space_reserved_on_disk_is_not_progress(self):
+        self.assertFalse(self.fetch(0))
+
+    def test_any_downloaded_byte_is_progress(self):
+        self.assertTrue(self.fetch(1))  # no fixed threshold: a model of many small files may add little per try
+
+    def test_a_handle_that_is_gone_reads_as_nothing(self):
+        self.assertEqual(runner._downloaded(SimpleNamespace(handles={}), "x"), 0)
+
+
+class OnlineMeansBothAnswer(unittest.TestCase):
+    def online(self, *answers):
+        calls = iter(answers)
+
+        def request(url, timeout, method=None):
+            answer = next(calls)
+            if isinstance(answer, Exception):
+                raise answer
+            return mock.MagicMock()
+
+        with mock.patch.object(runner, "request", request):
+            return runner._online()
+
+    def test_both_answer(self):
+        self.assertTrue(self.online("ok", "ok"))
+
+    def test_a_refusal_is_an_answer(self):
+        refused = urllib.error.HTTPError("https://huggingface.co/", 429, "Too Many Requests", {}, None)
+        self.assertTrue(self.online("ok", refused))
+
+    def test_no_connection_is_offline(self):
+        self.assertFalse(self.online(urllib.error.URLError("no route"), "ok"))
+        self.assertFalse(self.online("ok", TimeoutError()))
+
+
+class CountStallsInTheRunner(unittest.TestCase):
+    def setUp(self):
+        self.stalls = Stalls(1, 100)
+        patcher = mock.patch.object(runner, "_STALLS", self.stalls)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_offline_parks_nothing_and_says_so(self):
+        with mock.patch.object(runner, "_online", return_value=False), mock.patch("builtins.print") as said:
+            runner._count_stalls([(model("big", 10), False)])
+        self.assertEqual(self.stalls.parked(0), {})
+        self.assertIn("did not answer", said.call_args.args[0])
+
+    def test_online_parks_and_says_until_when(self):
+        with mock.patch.object(runner, "_online", return_value=True), mock.patch("builtins.print") as said:
+            runner._count_stalls([(model("big", 10), False)])
+        self.assertIn("big", self.stalls.parked(0))
+        self.assertIn("parked until", said.call_args.args[0])
 
 
 if __name__ == "__main__":

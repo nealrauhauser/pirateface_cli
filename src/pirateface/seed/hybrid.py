@@ -61,6 +61,42 @@ def blocks_per_piece(plen):
     return plen // BLOCK
 
 
+def encoded_size(name, files, trackers):
+    """A lower bound on the hybrid torrent's length, before any file is hashed.
+
+    Piece hashes are fixed width. Files of the same size share one piece-layer entry, which is what
+    identical files do and what different files of one size do not. The length is exact when every
+    file has its own size, and short when two files share a size. A job is refused only when this
+    bound is already over the upload limit.
+    files: mappings with "path" and "size", in any order.
+    """
+    ordered = sorted(files, key=lambda f: torrent_order(f["path"].split("/")))
+    total = sum(f["size"] for f in ordered)
+    plen = piece_length(total)
+    padded = len(ordered) > 1
+    tree, listed, layers = {}, [], {}
+    pad_index = pieces = 0
+    for item in ordered:
+        size, parts = item["size"], item["path"].split("/")
+        root, layer = _sized_hashes(size, plen)
+        pad_index = _file_entries(listed, tree, layers, parts, size, root, layer, plen, pad_index, padded)
+        if size:
+            pieces += -(-size // plen)  # one v1 hash per piece, including a short last piece
+    data, _, _ = _encode(name, trackers, plen, tree, listed, layers, b"\x00" * (20 * pieces))
+    return len(data)
+
+
+def _sized_hashes(size, plen):
+    """A pieces root and piece layer of the width this file will have. The root comes from the size,
+    so files of one size share a layer. The bytes are placeholders: only their length is encoded."""
+    if not size:
+        return b"", b""
+    root = size.to_bytes(32, "big")
+    if size <= plen:
+        return root, b""  # a file of one piece or less stores a root and no piece layer
+    return root, b"\x00" * (32 * -(-size // plen))
+
+
 def ceil_blocks(size):
     """How many 16 KiB blocks hold size bytes (a partial block counts)."""
     return -(-size // BLOCK)

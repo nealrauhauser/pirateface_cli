@@ -8,6 +8,7 @@ from tqdm.auto import tqdm
 from pirateface.config import CACHE_DIR, flag
 
 QUIET = flag("PF_QUIET")
+SHOWN_FILES = 3  # a model's files named before "and N more"
 
 _lock = threading.Lock()
 _announced = set()
@@ -57,6 +58,12 @@ def _print(line):
         tqdm.write(line, file=sys.stderr)
 
 
+def say(line):
+    """A line on stdout from another thread, above a progress bar rather than at the end of it."""
+    tqdm.write(line)
+    sys.stdout.flush()
+
+
 def _emit(line, stream):
     if stream is sys.stderr:
         _print(line)
@@ -75,8 +82,10 @@ def notes(rows, stream=sys.stderr):
     _emit("\n".join(_dim(f"{label:<8}", stream) + text for label, text in rows), stream)
 
 
-def aligned(rows, stream=sys.stdout, width=None):
+def aligned(rows, stream=None, width=None):
     """rows: (label, value). One line per fact, labels aligned. Short layer names are bold."""
+    if stream is None:
+        stream = sys.stdout  # pf work --log-json redirects human output after this module loads.
     rows = [(str(label), value) for label, value in rows if value is not None]
     if not rows:
         return
@@ -107,6 +116,11 @@ def _mb(n):
     return f"{n / 1e6:.1f} MB" if n >= 1e5 else f"{n / 1e3:.1f} kB"
 
 
+def printable(text):
+    """Text from the site, a plan or a torrent as one printable line: it goes to a terminal."""
+    return text if text.isprintable() else repr(text)
+
+
 def once(key):
     """True the first time this process sees key: a line keyed by it is printed once."""
     with _lock:
@@ -121,6 +135,17 @@ def banner(repo_id, files, size, where="Pirate Face"):
     if not once(repo_id):
         return
     note("swarm", f"{repo_id}  {files} files, {_mb(size)}" + ("" if where == "Pirate Face" else f"  · {where}"))
+
+
+def smart_seed_banner(repo_id, paths, size):
+    """The files of one model that Smart Seeding is about to fetch, said again only when they change."""
+    if not once((repo_id, *paths)):
+        return
+    names = ", ".join(map(printable, paths[:SHOWN_FILES]))
+    if len(paths) > SHOWN_FILES:
+        names += f" and {len(paths) - SHOWN_FILES} more"
+    files = "1 file" if len(paths) == 1 else f"{len(paths)} files"
+    note("swarm", f"{printable(repo_id)}  {files}, {_mb(size)}: {names}")
 
 
 def not_on_pirateface(repo_id, rescue_requested=False):
@@ -139,7 +164,7 @@ def repo_progress(repo_id):
         leave=False,
         file=sys.stderr,
         disable=QUIET or not sys.stderr.isatty(),
-        desc=repo_id,
+        desc=printable(repo_id),
         bar_format="{desc}  {bar:20}",
         ascii=not ansi(sys.stderr),
     )

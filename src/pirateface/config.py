@@ -68,11 +68,11 @@ def _count(name, default):
     return value
 
 
-# smart-seed: a planned model whose fetch fails this many times in a row without adding STALL_MIN_PROGRESS bytes
-# is parked for STALL_PARK_SECONDS: decide() passes over it, so the budget it reserves goes to models that arrive.
+# smart-seed: a planned model whose fetch fails this many times in a row without downloading a byte is parked for
+# STALL_PARK_SECONDS: decide() passes over it, so the budget it reserves goes to models that arrive. A failure counts
+# only when pf is online (runner._count_stalls), so an outage parks nothing.
 STALL_PARK_AFTER = _count("PF_STALL_PARK_AFTER", 3)  # 0 turns parking off
 STALL_PARK_SECONDS = _seconds("PF_STALL_PARK_SECONDS", 6 * 3600.0)
-STALL_MIN_PROGRESS = 64 << 20  # 64 MiB: less than this in one attempt is no progress
 TIMEOUT_ERROR = _TIMEOUT_ERROR
 
 

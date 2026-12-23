@@ -69,7 +69,7 @@ Selection differs by flow:
 
 - **Staged (`package.stage`: `pf submit`, unlisted `pf seed`):** excludes any POSIX relative path matching `(^|/)(\.|__pycache__/|id_(rsa|dsa|ecdsa|ed25519)(?:[-_]sk)?)|\.(pem|key|ppk|p12|pfx|kdbx|incomplete|lock|part)$` case-insensitively (drops dotfiles and dot-directories such as `.gitattributes`, `.git/`, `.pad/`).
 - **Unstaged (`hybrid.files_under`):** includes all files (including dotfiles), excluding only a top-level `.pad` directory.
-- **Work lease (`pf work`):** packs the exact file list from the site lease (includes dotfiles such as `.gitattributes` when listed).
+- **Work lease (`pf work`):** packs the leased file list minus the paths excluded by the staged filter.
 
 ### Path rules
 
@@ -172,7 +172,7 @@ For `size > plen`, `piece_roots` has one root per piece:
 
 These live torrents are packed under v1.1, whose `info.name` is `<org>--<repo>@<commit_12>`. Both pad conventions are represented: `DeepNarra/Paham` uses bare `.pad/<len>` and `unsloth/Qwen4-35B-A3B-GGUF` uses indexed `.pad/<n>-<len>`.
 
-Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.6`).
+Fetch `.torrent` from `https://api.pirateface.co/api/torrents/<v1>.torrent` (`User-Agent: pirateface/0.3.14`).
 
 | Repo @ revision | `name` | Files / pads | `total_size` | `piece length` | v1 (`btih`) / v2 (`btmh`) |
 | --- | --- | --- | --- | --- | --- |
