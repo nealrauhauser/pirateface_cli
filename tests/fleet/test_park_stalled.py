@@ -243,6 +243,34 @@ class ProgressIsDownloadedBytes(unittest.TestCase):
     def test_any_downloaded_byte_is_progress(self):
         self.assertTrue(self.fetch(1))  # no fixed threshold: a model of many small files may add little per try
 
+    def test_a_slow_model_that_gets_nothing_in_its_last_attempt_did_not_fail(self):
+        class Client:
+            downloads = 4
+
+            def __init__(self):
+                self.handles, self.attempts = {"slow": _Handle(0)}, []
+
+            def release(self, infohash):
+                pass
+
+            def fetching(self, model, files, _sharing, started):
+                self.attempts.append(model.repo_id)
+                if self.attempts.count("slow") == 1:
+                    if model.repo_id == "slow":
+                        self.handles["slow"].downloaded += 1
+                    yield model.repo_id == "slow"  # slow beside the other one: it is stopped, and goes on alone
+                if model.repo_id == "slow":
+                    raise FetchError("slow: stalled")
+                return model.repo_id, files
+
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = [FetchJob(model(name, 1), model(name, 1).files) for name in ("slow", "other")]
+            client = Client()
+            with mock.patch("builtins.print"), mock.patch.object(runner, "FETCH_STEP_SECONDS", 0):
+                outcomes = runner._fetch_all(jobs, Store(Path(directory)), client)
+        self.assertEqual(client.attempts, ["slow", "other", "slow"])
+        self.assertEqual({model.repo_id: progressed for model, progressed in outcomes}, {"slow": True, "other": True})
+
     def test_a_handle_that_is_gone_reads_as_nothing(self):
         self.assertEqual(runner._downloaded(SimpleNamespace(handles={}), "x"), 0)
 
