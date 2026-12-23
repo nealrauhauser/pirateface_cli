@@ -5,6 +5,7 @@ import json
 import urllib.error
 from dataclasses import dataclass
 
+from pirateface import config, ui
 from pirateface.client.api import request
 from pirateface.config import API
 
@@ -72,12 +73,27 @@ def _parse(body):
         evict = tuple(str(entry) for entry in body.get("evict") or [])
     except (KeyError, TypeError, ValueError) as e:
         raise Unavailable(f"the Smart Seeding plan's answer is malformed: {e}") from e
+    models = _without_skipped(models)
     return Plan(
         budget_bytes=int(_number(body, "budget_bytes")),
         allocated_bytes=int(_number(body, "allocated_bytes")),
         models=models,
         evict=evict,
     )
+
+
+def _without_skipped(models, skip=None):
+    """The plan's models minus those named in PF_SMART_SEED_SKIP (repo ids or infohashes, comma-separated): models
+    this node must not fetch, e.g. a listing whose missing pieces no peer and no web seed can supply (#557)."""
+    skip = config.SMART_SEED_SKIP if skip is None else skip
+    kept = []
+    for model in models:
+        if model.repo_id.lower() in skip or model.infohash.lower() in skip:
+            if ui.once(f"smart-seed skip {model.infohash}"):
+                print(f"[pirateface] smart-seed: {ui.printable(model.repo_id)}: skipped, PF_SMART_SEED_SKIP names it")
+            continue
+        kept.append(model)
+    return tuple(kept)
 
 
 def _plan_json(budget_bytes, holding, node_id=None, name=None):
