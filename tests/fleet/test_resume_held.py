@@ -1,7 +1,10 @@
 """#405: after a restart, held files are back in the session and checked; a failed check demotes the file."""
 
+import contextlib
+import io
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,7 +12,7 @@ from unittest import mock
 import libtorrent as lt
 
 from pirateface.client.files import _file_index
-from pirateface.fleet import download, hash_trees, runner
+from pirateface.fleet import download, hash_trees, plan, runner
 from pirateface.fleet.store import HeldFile, Store
 from tests.fleet.local_site import listening_session
 
@@ -32,6 +35,10 @@ def _make_torrent(root, payload):
     lt.set_piece_hashes(ct, str(src.parent))
     data = lt.bencode(ct.generate())
     return data, str(lt.torrent_info(data).info_hashes().v1)
+
+
+class _Stop(Exception):
+    """Raised by the stubbed plan fetch to end the loop under test."""
 
 
 class _HeldTorrent(unittest.TestCase):
@@ -179,3 +186,58 @@ class TorrentAfterOutageTests(_HeldTorrent):
         with mock.patch.object(runner, "_add_missing_torrents") as add:
             runner.Session(self.fleet).keep_seeding(self.held)
         add.assert_called_once_with(self.fleet, self.held, {})
+
+    def test_metadata_that_arrived_first_keeps_the_handle(self):
+        self.resume(self.data)
+        self.checked()
+        handle = self.handles[self.ih]
+        raw = handle.raw
+        with (
+            mock.patch("pirateface.fleet.download.api.TRACKERS", ()),
+            mock.patch("pirateface.fleet.download.api.download", return_value=None),
+            mock.patch("pirateface.fleet.download.api.torrent_file", return_value=self.data),
+        ):
+            atp = runner._held_params(self.fleet, self.ih, self.held.entries[0].repo_id)
+        session = mock.Mock()
+        with mock.patch.object(hash_trees, "_get_session", return_value=session):
+            self.assertFalse(hash_trees.add_metadata(handle, atp))
+        session.remove_torrent.assert_not_called()
+        self.assertIs(handle.raw, raw)
+
+    def run_loop(self, answers):
+        fetched = mock.Mock(side_effect=answers)
+        asked = []
+        current = plan.Plan(10**9, 0, (), ())
+        with (
+            mock.patch.object(runner.plan, "fetch", fetched),
+            mock.patch.object(
+                runner, "_add_missing_torrents", side_effect=lambda *args: asked.append(fetched.call_count)
+            ),
+            mock.patch.object(runner.heartbeat, "send"),
+            mock.patch.object(runner.time, "sleep"),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+            self.assertRaises(_Stop),
+        ):
+            runner._loop(
+                types.SimpleNamespace(budget=10**9),
+                self.fleet,
+                self.held,
+                current,
+                runner.Session(self.fleet),
+                None,
+                {},
+                None,
+                "n" * 32,
+                None,
+                None,
+            )
+        return asked
+
+    def test_a_failed_plan_fetch_does_not_ask_for_torrents_again(self):
+        answers = [plan.Unavailable("down"), _Stop()]
+        self.assertEqual(self.run_loop(answers), [0])  # only before the first fetch, not on the retry
+
+    def test_a_plan_fetch_asks_for_torrents_again(self):
+        answers = [plan.Plan(10**9, 0, (), ()), _Stop()]
+        self.assertEqual(self.run_loop(answers), [0, 1])
