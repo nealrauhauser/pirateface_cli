@@ -93,6 +93,6 @@ def open_file(
 ):
     """A Stream for one file. expected_size: the leased file size in bytes. A file of another size fails loudly
     instead of being hashed as if it were complete."""
-    url = f"{hub.HF}/{repo}/resolve/{urllib.parse.quote(revision)}/{urllib.parse.quote(path)}"
+    url = f"{hub.HF}/{repo}/resolve/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(path)}"
     chunks = iter(hf_file.Download(url, hub.headers(), path, offset, expected_size, connections))
     return Stream(chunks, path, on_read, on_end, rate_limiter, offset, sha)
