@@ -1,6 +1,6 @@
 [project]
 name = "pirateface"
-version = "0.4.1"
+version = "0.4.1+machineelves.15.trial"
 description = "Download Hugging Face models over BitTorrent from Pirate Face seeders. No code changes."
 readme = "README.md"
 license = "MIT"
