@@ -225,6 +225,16 @@ class ResumeHeldTests(_HeldTorrent):
         self.assertEqual(save_resume(self.fleet, self.held, self.handles), 0)
         self.assertFalse(self.saved.exists())
 
+    def test_a_changed_torrent_is_not_asked_for_resume_data(self):
+        # A pass every 2 s during the check: a changed file must not cost a disk-cache flush on each one.
+        self._check()
+        self._change()
+        with mock.patch.object(alerts, "resume_data", side_effect=alerts.resume_data) as asked:
+            for _ in range(5):
+                self.assertEqual(resume.save_checked(self.fleet, self.held, self.handles), 0)
+        self.assertEqual(asked.call_count, 0)
+        self.assertFalse(self.saved.exists())
+
     @unittest.skipUnless(os.name == "posix", "SIGTERM ends the process on Windows")
     def test_sigterm_saves_and_then_ends_the_process(self):
         ended = []

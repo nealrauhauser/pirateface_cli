@@ -190,10 +190,13 @@ def _save_one(fleet_dir, torrent, handle):
         if status.state not in _COMPLETE or (errc and errc.value()):
             return False
         ti = handle.torrent_file()
-        blob = alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
-    if ti is None:
-        return False
-    if _snapshot(fleet_dir, torrent, ti) != files:
+        if ti is None:
+            return False
+        # A file that changed since the check: no resume data is asked for (it flushes the disk cache, and a pass
+        # every few seconds would ask again for nothing). The second look below catches a change during the save.
+        changed = _snapshot(fleet_dir, torrent, ti) != files
+        blob = None if changed else alerts.resume_data(handle, flags=int(lt.save_resume_flags_t.flush_disk_cache))
+    if changed or _snapshot(fleet_dir, torrent, ti) != files:
         _discard(dest)  # a file changed after an earlier save: that resume data would skip a check it must not
         return False
     if not blob:
