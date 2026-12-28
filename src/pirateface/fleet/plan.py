@@ -9,6 +9,7 @@ import urllib.error
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from pirateface import config, ui
 from pirateface.client.api import request
 from pirateface.config import API
 from pirateface.seed.user import read_key
@@ -136,6 +137,7 @@ def _parse(body, received_at=None):
     evict_deadline = None
     if generated_at is not None and evict_expires_at is not None and received_at is not None:
         evict_deadline = received_at + (evict_expires_at - generated_at).total_seconds()
+    models = _without_skipped(models)
     return Plan(
         budget_bytes=budget_bytes,
         allocated_bytes=allocated_bytes,
@@ -144,6 +146,20 @@ def _parse(body, received_at=None):
         evict_expires_at=evict_expires_at,
         evict_deadline=evict_deadline,
     )
+
+
+def _without_skipped(models, skip=None):
+    """The plan's models minus those named in PF_SMART_SEED_SKIP (repo ids or infohashes, comma-separated): models
+    this node must not fetch, e.g. a listing whose missing pieces no peer and no web seed can supply (#557)."""
+    skip = config.SMART_SEED_SKIP if skip is None else skip
+    kept = []
+    for model in models:
+        if model.repo_id.lower() in skip or model.infohash.lower() in skip:
+            if ui.once(f"smart-seed skip {model.infohash}"):
+                print(f"[pirateface] smart-seed: {ui.printable(model.repo_id)}: skipped, PF_SMART_SEED_SKIP names it")
+            continue
+        kept.append(model)
+    return tuple(kept)
 
 
 def policy_of(args):
