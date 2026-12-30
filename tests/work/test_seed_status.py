@@ -418,8 +418,12 @@ class BuildLogJson(CliCase):
         events = [json.loads(line) for line in lines]
         for event in events:
             self.assertEqual(event["schema"], 1)
-        self.assertEqual(events[-1]["phase"], "listed")
-        self.assertEqual(events[-1]["name"], "w")
+        phases = [event["phase"] for event in events]
+        self.assertEqual(phases.count("listed"), 1)
+        listed = phases.index("listed")
+        self.assertEqual(events[listed]["name"], "w")
+        # The worker may already ask for its next job before the test stops it (a loaded CI runner does).
+        self.assertLessEqual(set(phases[listed + 1 :]), {"polling", "idle"})
         for text in ("[pirateface]", "deprecated", "Drained"):
             self.assertNotIn(text, out)
 
