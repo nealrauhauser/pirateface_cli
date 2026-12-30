@@ -29,6 +29,7 @@ BUILD_SHARE = 0.25  # the most of --budget that built models may take: they are 
 HOLD_SECONDS = 2 * 3600  # how long downloads leave that share free after the last model that was kept
 DEFAULT_MAX_BYTES = 500 << 30  # the site's own limit for a job when the request names none
 EXIT_SECONDS = 4  # how long a stop waits for the answer to a job request: docker stop kills after 10
+SAY_AGAIN_SECONDS = 3600  # a failure that goes on is printed again after this long, so the log does not fall silent
 
 
 def _lane(args, fleet_dir):
@@ -100,11 +101,15 @@ class Builder:
         self.leased = None  # the job whose lease may still be open
         self.hold_until = time.monotonic() + HOLD_SECONDS
         self.ready = 0.0  # when the next job may be asked for
-        self.said = None
+        self.said, self.said_at = None, 0.0
 
     def _say(self, message, file=None):
-        if message != self.said:
+        """Print a line once while it stays the same. A failure (on stderr) is printed again each SAY_AGAIN_SECONDS."""
+        now = time.monotonic()
+        again = file is sys.stderr and now - self.said_at >= SAY_AGAIN_SECONDS
+        if message != self.said or again:
             print(message, file=file)
+            self.said_at = now
         self.said = message
 
     def _claim(self):
